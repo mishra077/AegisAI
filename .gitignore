@@ -1,0 +1,34 @@
+# --- Python Environment ---
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.env
+
+# --- AI & Database (Crucial) ---
+# Do not push your vector database folders!
+./chroma_data
+*.db
+*.sqlite
+*.sqlite3
+
+# --- Models & Heavy Files ---
+# If you download models manually to a folder, exclude it
+models/
+*.bin
+*.onnx
+*.safetensors
+*.pt
+*.pth
+
+# --- App Specific ---
+# Exclude temporary generation folders if you save images locally
+outputs/
+temp_images/
+logs/
+
+# --- OS Specific ---
+.DS_Store
+Thumbs.db

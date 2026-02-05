@@ -1,0 +1,26 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+pydantic
+
+# --- Distributed Task Management ---
+celery
+redis
+
+# --- Local Vector Database (RAG) ---
+chromadb
+langchain-chroma
+sentence-transformers
+
+# --- AI Inference & Compliance ---
+torch
+torchvision
+torchaudio
+diffusers
+transformers
+accelerate
+pillow
+
+# --- Infrastructure & Communication ---
+psycopg2-binary
+requests
