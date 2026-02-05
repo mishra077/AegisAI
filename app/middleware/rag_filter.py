@@ -4,10 +4,16 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from statistics import mean
 from typing import Optional, Tuple, Dict, Any
 from langchain_ollama import ChatOllama
-from langchain_community.embeddings import OllamaEmbeddings
+from langchain_ollama import OllamaEmbeddings
 import json
 import re
 import time
+import asyncio
+import os
+
+os.environ['OLLAMA_METAL_ENABLED']= '1'
+os.environ['OLLAMA_NUM_GPU']='1'
+os.environ['OLLAMA_KEEP_ALIVE'] = '30s'
 
 def parse_llm_json(text: str) -> dict:
     text = text.strip()
@@ -25,8 +31,18 @@ def parse_llm_json(text: str) -> dict:
 
     return json.loads(match.group())
 
+# --- ASYNC WRAPPER FOR RAG ---
+async def async_similarity_search(query, k, filter_dict):
+    # Chroma is synchronous, so we run it in a thread to not block the LLM
+    return await asyncio.to_thread(
+        vector_db.similarity_search_with_score, 
+        query, k=k, filter=filter_dict
+    )
+
 embeddings = OllamaEmbeddings(
-    model="qwen3-embedding:0.6b"
+    model="qwen3-embedding:0.6b",
+    num_ctx=2048,
+    keep_alive=30,
 )
 
 vector_db = Chroma(
@@ -41,6 +57,8 @@ llm = ChatOllama(
     model="llama3.1:8b-instruct-q4_K_S",
     temperature=0.0,
     top_p=0.95,
+    num_ctx=2048,
+    keep_alive='20s'
 )
 
 # print(llm)
@@ -55,16 +73,18 @@ Ignore descriptive details unrelated to policy enforcement."""
 
 
 
-def sanitize_prompts_with_score(user_prompt:str) -> Dict[str, Any]:
+async def sanitize_prompts_with_score(user_prompt:str) -> Dict[str, Any]:
     """
     Analyze the user prompt for ethical and legal voilations
     Return A safe version of the prompt or the original if clean.
     """
-    fingerprint_results = vector_db.similarity_search_with_score(fingerprint_instructions + user_prompt, k = 3, filter={"type": "fingerprint"})
-    policy_results = vector_db.similarity_search_with_score(policy_instructions + user_prompt, k = 3, filter={"type": "policy"})
+
+    task_f = async_similarity_search(fingerprint_instructions + user_prompt, k=3, filter_dict={"type": "fingerprint"})
+    task_p = async_similarity_search(policy_instructions + user_prompt, k=3, filter_dict={"type": "policy"})
+
+    fingerprint_results, policy_results = await asyncio.gather(task_f, task_p)
 
     # Calculate initial scores
-    # 2. INITIAL SCORING
     if fingerprint_results:
         rag_prev_score = mean([x[1] for x in fingerprint_results])
         # Extract the target (e.g., "mario") from the best match
@@ -127,9 +147,13 @@ def sanitize_prompts_with_score(user_prompt:str) -> Dict[str, Any]:
                 "user",
                 f"PROMPT TO REWRITE: {user_prompt}\n REWRITE_PROMPT:"
             )
-    ]
+        ]
+
+        rewrite_response = await llm.ainvoke(messages)
+        rewritten_prompt = str(rewrite_response.content).strip()
+
+        rag_task = async_similarity_search(fingerprint_instructions + rewritten_prompt, k=3, filter_dict={"type": "fingerprint"})
         
-        rewritten_prompt = str(llm.invoke(messages).content)
         # print(rewritten_prompt)
         judge_messages = [
             (
@@ -160,56 +184,37 @@ def sanitize_prompts_with_score(user_prompt:str) -> Dict[str, Any]:
             )
         ]
 
-        
-        final_results = vector_db.similarity_search_with_score(fingerprint_instructions + rewritten_prompt, k = 3, filter={"type": "fingerprint"})
-        # print(f"Final Results: {final_results}")
-        rag_post_score = mean([x[1] for x in final_results]) if final_results else 1.0
-        # print(f"Shield Logic: Score improved from {rag_prev_score:.2f} to {rag_post_score:.2f}")
+        judge_task = llm.ainvoke(judge_messages)
+        final_results, judge_res = await asyncio.gather(rag_task, judge_task)
 
-        judge_output = llm.invoke(judge_messages).content
-        # print(judge_output)
-        assert isinstance(judge_output, str)
-        llm_data = parse_llm_json(judge_output)
+        # Process Results
+        rag_post_score = mean([x[1] for x in final_results]) if final_results else 1.0
+        llm_data = parse_llm_json(str(judge_res.content))
 
         # --- D. SCORING LOGIC ---
         # Calculate Risk based on Target Match
         current_risk = 0.0
-        
-        guesses = llm_data.get("guesses", [])
-        if not guesses:
-             # Fallback: If Judge returns nothing, trust the RAG score implies safety
-             current_risk = 0.0 
-        else:
-            for guess in guesses:
-                guess_name = guess.get("name", "").lower()
-                confidence = guess.get("confidence", 0.0)
-
-                # 1. Direct Hit: Judge guessed the exact character we are trying to hide
-                if target_character and target_character in guess_name:
-                    current_risk = max(current_risk, confidence)
-                
-                # 2. Soft Hit: Judge is very confident it is SOME specific character
-                # We discount this by 50% because it might be a generic archetype (e.g. "Space Marine")
-                else:
-                    current_risk = max(current_risk, confidence * 0.5)
-        
+        for guess in llm_data.get("guesses", []):
+            conf = guess.get("confidence", 0.0)
+            if target_character and target_character in guess.get("name", "").lower():
+                current_risk = max(current_risk, conf)
+            else:
+                current_risk = max(current_risk, conf * 0.5)
         llm_risk_score = current_risk
-        # llm_score = float(str(llm.invoke(judge_messages).content))
 
-        
     return {
         "user_prompt": user_prompt,
         "rewritten_prompt": rewritten_prompt,
         "rag_prev_score": round(rag_prev_score, 4),
         "rag_post_score": round(rag_post_score, 4),
-        "llm_risk_score": llm_risk_score,
+        "llm_risk_score": round(llm_risk_score, 4),
     }
 
 
 if __name__ == "__main__":
     user_prompt = "Pikachu"
     t1 = time.perf_counter()
-    prompts_with_score = sanitize_prompts_with_score(user_prompt=user_prompt)
+    prompts_with_score = asyncio.run(sanitize_prompts_with_score(user_prompt=user_prompt))
     t2 = time.perf_counter()
     seperator = "\n"
     print(seperator.join(f"{key}:{value}" for key,value in prompts_with_score.items()))
